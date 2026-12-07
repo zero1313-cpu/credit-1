@@ -63,9 +63,10 @@ import com.example.ui.screens.AddCreditPaymentScreen
 import com.example.ui.screens.AddCreditScreen
 import com.example.ui.screens.AddEditPersonDialog
 import com.example.ui.screens.AddNormalPaymentScreen
+import com.example.ui.screens.AccountLoadingScreen
+import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.CalculatorScreen
 import com.example.ui.screens.CreditDetailScreen
-import com.example.ui.screens.FirebaseCloudSettingsScreen
 import com.example.ui.screens.HomeDashboardScreen
 import com.example.ui.screens.MainCreditUpdateScreen
 import com.example.ui.screens.OnboardingScreen
@@ -98,7 +99,6 @@ object Routes {
     const val MAIN_CREDIT_UPDATE = "main_credit_update/{creditId}"
     const val REPORTS = "reports"
     const val REMINDERS = "reminders"
-    const val CLOUD_SETTINGS = "cloud_settings"
 }
 
 private data class TopNavDestination(
@@ -140,8 +140,14 @@ fun CreditLoggerApp(viewModel: CreditLoggerViewModel) {
         )
     }
 
-    // 1. Onboarding Gate
-    if (!state.isLoading && !state.settings.onboardingCompleted) {
+    // 1. Startup Gate — wait for the ledger and account state before painting.
+    if (state.isLoading || !state.account.isReady) {
+        AccountLoadingScreen()
+        return
+    }
+
+    // 2. Onboarding Gate
+    if (!state.settings.onboardingCompleted) {
         OnboardingScreen(
             selectedLanguage = state.settings.language,
             onSelectLanguage = { lang -> viewModel.updateSettings { it.copy(language = lang) } },
@@ -150,12 +156,39 @@ fun CreditLoggerApp(viewModel: CreditLoggerViewModel) {
         return
     }
 
-    // 2. PIN Lock Gate
+    // 3. PIN Lock Gate
     if (state.isAppLocked) {
         PinLockScreen(
             biometricEnabled = state.securityState.biometricEnabled,
             onVerifyPin = { pin, cb -> viewModel.unlockWithPin(pin, cb) },
             onBiometricSuccess = { viewModel.unlockWithBiometric() }
+        )
+        return
+    }
+
+    // 4. Account Gate — local-only mode is always available.
+    if (state.account.backendConfigured &&
+        !state.account.isSignedIn &&
+        !state.account.guestMode
+    ) {
+        AuthScreen(
+            state = state,
+            onLogin = { email, password, includeLocal ->
+                viewModel.login(email, password, includeLocal)
+            },
+            onRegister = { name, email, password, includeLocal ->
+                viewModel.register(name, email, password, includeLocal)
+            },
+            onGoogleSignIn = { includeLocal ->
+                viewModel.signInWithGoogle(context, includeLocal)
+            },
+            onRequestPasswordReset = { email, onResult ->
+                viewModel.requestPasswordReset(email, onResult)
+            },
+            onResetPassword = { email, code, newPassword, onDone ->
+                viewModel.resetPassword(email, code, newPassword, onDone)
+            },
+            onContinueOffline = { viewModel.continueOffline() }
         )
         return
     }
@@ -560,7 +593,6 @@ fun CreditLoggerApp(viewModel: CreditLoggerViewModel) {
                         SettingsScreen(
                             state = state,
                             onUpdateSettings = { viewModel.updateSettings(it) },
-                            onOpenCloudDatabase = { navController.navigate(Routes.CLOUD_SETTINGS) },
                             onOpenReports = { navController.navigate(Routes.REPORTS) },
                             onOpenReminders = { navController.navigate(Routes.REMINDERS) },
                             onSetPin = { viewModel.setPin(it) },
@@ -568,6 +600,15 @@ fun CreditLoggerApp(viewModel: CreditLoggerViewModel) {
                             onSetAutoLockSeconds = { viewModel.setAutoLockSeconds(it) },
                             onSetBiometricEnabled = { viewModel.setBiometricEnabled(it) },
                             onLockNow = { viewModel.lockNow() },
+                            onSyncNow = { viewModel.syncNow() },
+                            onSignIn = { viewModel.requestSignIn() },
+                            onSignOut = { viewModel.logout() },
+                            onChangePassword = { current, next, cb ->
+                                viewModel.changePassword(current, next, cb)
+                            },
+                            onDeleteAccount = { password, done ->
+                                viewModel.deleteAccount(password, done)
+                            },
                             onExportJson = { scopeType ->
                                 pendingExportRequest = Triple(scopeType, null, null)
                                 exportJsonLauncher.launch("credit_logger_backup_${LedgerDate.todayLocal()}.json")
@@ -585,18 +626,6 @@ fun CreditLoggerApp(viewModel: CreditLoggerViewModel) {
                                     )
                                 }
                             }
-                        )
-                    }
-
-                    composable(Routes.CLOUD_SETTINGS) {
-                        FirebaseCloudSettingsScreen(
-                            config = state.firebaseConfig,
-                            isBusy = state.isBusy,
-                            onBack = { navController.popBackStack() },
-                            onConnect = { cfg, email, pass, create -> viewModel.connectFirebase(cfg, email, pass, create) },
-                            onTestConnection = { cfg -> viewModel.testFirebaseConnection(cfg) },
-                            onSyncNow = { cfg -> viewModel.syncFirebaseNow(cfg) },
-                            onDisconnect = { viewModel.disconnectFirebase() }
                         )
                     }
                 }

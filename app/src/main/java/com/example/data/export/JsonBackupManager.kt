@@ -159,7 +159,7 @@ class JsonBackupManager(private val db: CreditLoggerDatabase) {
             put("adjustments", JSONArray(adjustments.map { adjustmentToJson(it) }))
             put("auditLogs", JSONArray(auditLogs.map { auditToJson(it) }))
             put("reminders", JSONArray(reminders.map { reminderToJson(it) }))
-            // Never export PIN secrets, salts, auth tokens, or Firebase credentials!
+            // Never export PIN secrets, salts, auth tokens, or account credentials!
             if (exportedSettings != null) {
                 put("preferences", settingsToJson(exportedSettings))
             }
@@ -311,7 +311,13 @@ class JsonBackupManager(private val db: CreditLoggerDatabase) {
                         addedEvents++
                     }
                 }
-                db.adjustmentDao().upsertAll(b.adjustments.map { it.toEntity() })
+                val existingAdjustments = db.adjustmentDao().getAll().associateBy { it.id }
+                for (adjustment in b.adjustments) {
+                    val cur = existingAdjustments[adjustment.id]
+                    if (cur == null || adjustment.updatedAt > cur.updatedAt) {
+                        db.adjustmentDao().upsert(adjustment.toEntity())
+                    }
+                }
                 for (rem in b.reminders) {
                     val cur = existingReminders[rem.id]
                     if (cur == null || rem.updatedAt > cur.updatedAt) {

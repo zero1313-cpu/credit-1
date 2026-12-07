@@ -1,6 +1,6 @@
 {
   "name": "CREDIT LOGGER",
-  "description": "Personal credit, calendar-based interest, and payment ledger with offline Room database, Hindi-first bilingual UI, PDF statements, JSON backup, and optional Firebase sync.",
+  "description": "Personal credit, calendar-based interest, and payment ledger with offline Room database, secure account login, encrypted per-user sync, Hindi-first bilingual UI, PDF statements, and JSON backup.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -16,3 +16,8 @@
 local.properties
 .env
 debug.keystore
+*.jks
+*.keystore
+node_modules
+server/node_modules
+my-upload-key.jks

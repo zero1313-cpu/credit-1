@@ -223,16 +223,3 @@ data class AppSettings(
     val updatedAt: Long = 0L
 )
 
-data class FirebaseCloudConfig(
-    val apiKey: String = "",
-    val authDomain: String = "",
-    val projectId: String = "",
-    val storageBucket: String = "",
-    val messagingSenderId: String = "",
-    val appId: String = "",
-    val userEmail: String = "",
-    val isConnected: Boolean = false,
-    val lastSyncTime: Long = 0L,
-    val lastSyncStatus: String = "",
-    val lastError: String = ""
-)

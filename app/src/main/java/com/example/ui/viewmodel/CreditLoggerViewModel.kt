@@ -2,6 +2,9 @@ package com.example.ui.viewmodel
 
 import android.app.Application
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import androidx.core.net.toUri
 import androidx.lifecycle.AndroidViewModel
@@ -13,8 +16,19 @@ import com.example.data.export.ImportResultSummary
 import com.example.data.export.JsonBackupManager
 import com.example.data.export.PdfAndShareManager
 import com.example.data.local.CreditLoggerDatabase
-import com.example.data.remote.FirebaseSyncManager
+import com.example.data.remote.ApiClient
+import com.example.data.remote.ApiErrors
+import com.example.data.remote.ApiException
+import com.example.data.remote.ForgotPasswordResult
+import com.example.data.remote.toAccountUser
 import com.example.data.repository.LedgerRepository
+import com.example.data.sync.SyncEngine
+import com.example.data.sync.SyncScheduler
+import com.example.domain.account.AccountUser
+import com.example.domain.account.AuthSession
+import com.example.security.AccountState
+import com.example.security.AuthStore
+import com.example.security.GoogleSignInHelper
 import com.example.domain.engine.DashboardFinancialSummary
 import com.example.domain.engine.InterestEngine
 import com.example.domain.engine.LedgerDate
@@ -29,7 +43,6 @@ import com.example.domain.model.AuditLog
 import com.example.domain.model.Credit
 import com.example.domain.model.CreditEvent
 import com.example.domain.model.DashboardFilter
-import com.example.domain.model.FirebaseCloudConfig
 import com.example.domain.model.InterestMethod
 import com.example.domain.model.Payment
 import com.example.domain.model.PaymentMethod
@@ -41,10 +54,14 @@ import com.example.notifications.ReminderScheduler
 import com.example.security.SecurityPreferencesStore
 import com.example.security.SecurityState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -64,7 +81,7 @@ data class MainUiState(
     val settings: AppSettings = AppSettings(),
     val securityState: SecurityState = SecurityState(),
     val isAppLocked: Boolean = false,
-    val firebaseConfig: FirebaseCloudConfig = FirebaseCloudConfig(),
+    val account: AccountState = AccountState(),
     val calculatorHistory: List<String> = emptyList(),
     val dashboardFilter: DashboardFilter = DashboardFilter.THIS_MONTH,
     val customStartDate: LedgerDate = LedgerDate.todayLocal().plusDays(-30),
@@ -93,14 +110,30 @@ data class MainUiState(
     val errorMessage: String? = null
 )
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class CreditLoggerViewModel(application: Application) : AndroidViewModel(application) {
-
     private val appContext: Context = application.applicationContext
-    private val db = CreditLoggerDatabase.getInstance(appContext)
-    val repository = LedgerRepository(db, appContext)
     private val securityStore = SecurityPreferencesStore(appContext)
-    private val backupManager = JsonBackupManager(db)
-    private val firebaseSyncManager = FirebaseSyncManager(appContext, db, securityStore)
+    private val authStore = AuthStore(appContext)
+    private val apiClient = ApiClient(appContext, authStore)
+    private val connectivityManager =
+        appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    private val networkFlow = MutableStateFlow(hasValidatedInternet())
+    private val isSyncingFlow = MutableStateFlow(false)
+    private val sessionEpochFlow = MutableStateFlow(0)
+
+    /**
+     * The active ledger is swapped atomically when the account changes. Every
+     * repository flow is flat-mapped from this state, so no row from one
+     * account's database can leak into another account's UI.
+     */
+    private val dataLayerFlow = MutableStateFlow(createDataLayer(activeScope()))
+
+    private val dataLayer: DataLayer get() = dataLayerFlow.value
+    private val db: CreditLoggerDatabase get() = dataLayer.db
+    val repository: LedgerRepository get() = dataLayer.repository
+    private val backupManager: JsonBackupManager get() = dataLayer.backupManager
+    private val syncEngine: SyncEngine get() = dataLayer.syncEngine
 
     private val dashboardFilterFlow = MutableStateFlow(DashboardFilter.THIS_MONTH)
     private val customRangeFlow = MutableStateFlow(
@@ -117,30 +150,49 @@ class CreditLoggerViewModel(application: Application) : AndroidViewModel(applica
 
     init {
         refreshDbSize()
+        registerNetworkMonitor()
+        bootstrapAccount()
     }
 
-    private val coreDataFlow = combine(
-        repository.personsFlow,
-        repository.creditsFlow,
-        repository.eventsFlow,
-        repository.paymentsFlow,
-        repository.adjustmentsFlow
-    ) { persons, credits, events, payments, adjustments ->
-        CoreData(persons, credits, events, payments, adjustments)
+    private val accountFlow = combine(
+        authStore.accountState,
+        networkFlow,
+        isSyncingFlow,
+        sessionEpochFlow
+    ) { account, online, syncing, epoch ->
+        account.copy(
+            isOnline = online,
+            isSyncing = syncing,
+            sessionEpoch = epoch,
+            backendConfigured = apiClient.isConfigured
+        )
     }
 
-    private val metaDataFlow = combine(
-        repository.auditLogsFlow,
-        repository.remindersFlow,
-        repository.settingsFlow,
-        securityStore.securityState,
-        securityStore.firebaseConfig
-    ) { audits, reminders, settings, security, fbConfig ->
-        if (!hasCheckedInitialLock.value) {
-            hasCheckedInitialLock.value = true
-            if (security.hasPin) isLockedFlow.value = true
+    private val coreDataFlow = dataLayerFlow.flatMapLatest { layer ->
+        combine(
+            layer.repository.personsFlow,
+            layer.repository.creditsFlow,
+            layer.repository.eventsFlow,
+            layer.repository.paymentsFlow,
+            layer.repository.adjustmentsFlow
+        ) { persons, credits, events, payments, adjustments ->
+            CoreData(persons, credits, events, payments, adjustments)
         }
-        MetaData(audits, reminders, settings, security, fbConfig)
+    }
+
+    private val metaDataFlow = dataLayerFlow.flatMapLatest { layer ->
+        combine(
+            layer.repository.auditLogsFlow,
+            layer.repository.remindersFlow,
+            layer.repository.settingsFlow,
+            securityStore.securityState
+        ) { audits, reminders, settings, security ->
+            if (!hasCheckedInitialLock.value) {
+                hasCheckedInitialLock.value = true
+                if (security.hasPin) isLockedFlow.value = true
+            }
+            MetaData(audits, reminders, settings, security)
+        }
     }
 
     private val filterDataFlow = combine(
@@ -166,8 +218,9 @@ class CreditLoggerViewModel(application: Application) : AndroidViewModel(applica
         coreDataFlow,
         metaDataFlow,
         filterDataFlow,
-        statusFlow
-    ) { core, meta, filter, status ->
+        statusFlow,
+        accountFlow
+    ) { core, meta, filter, status, account ->
         val (startFilter, endFilter) = resolveFilterRange(
             filter.dashboardFilter,
             filter.asOfDate,
@@ -205,7 +258,7 @@ class CreditLoggerViewModel(application: Application) : AndroidViewModel(applica
             settings = meta.settings,
             securityState = meta.security,
             isAppLocked = meta.security.hasPin && filter.isLocked,
-            firebaseConfig = meta.fbConfig,
+            account = account,
             calculatorHistory = filter.calcHistory,
             dashboardFilter = filter.dashboardFilter,
             customStartDate = filter.customStart,
@@ -819,61 +872,326 @@ class CreditLoggerViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    // --- Optional Firebase Cloud Sync ---
-    fun connectFirebase(
-        config: FirebaseCloudConfig,
+    // --- Account & authentication ---
+    fun login(email: String, password: String, includeLocalData: Boolean) {
+        viewModelScope.launch {
+            runSafe {
+                val session = withContext(Dispatchers.IO) { apiClient.login(email, password) }
+                completeSignIn(session, includeLocalData)
+            }
+        }
+    }
+
+    fun register(name: String, email: String, password: String, includeLocalData: Boolean) {
+        viewModelScope.launch {
+            runSafe {
+                val session = withContext(Dispatchers.IO) {
+                    apiClient.register(email, password, name)
+                }
+                completeSignIn(session, includeLocalData)
+            }
+        }
+    }
+
+    fun signInWithGoogle(context: Context, includeLocalData: Boolean) {
+        viewModelScope.launch {
+            runSafe {
+                try {
+                    val idToken = GoogleSignInHelper.requestIdToken(context)
+                    val session = withContext(Dispatchers.IO) { apiClient.loginWithGoogle(idToken) }
+                    completeSignIn(session, includeLocalData)
+                } catch (_: androidx.credentials.exceptions.GetCredentialCancellationException) {
+                    // The user closed the Google account picker; no error needed.
+                }
+            }
+        }
+    }
+
+    fun requestPasswordReset(email: String, onResult: (ForgotPasswordResult?) -> Unit) {
+        viewModelScope.launch {
+            runSafe {
+                try {
+                    val result = withContext(Dispatchers.IO) { apiClient.forgotPassword(email) }
+                    onResult(result)
+                } catch (error: Exception) {
+                    onResult(null)
+                    throw error
+                }
+            }
+        }
+    }
+
+    fun resetPassword(
         email: String,
-        password: String,
-        createIfMissing: Boolean
+        code: String,
+        newPassword: String,
+        onDone: (Boolean) -> Unit
     ) {
         viewModelScope.launch {
             runSafe {
-                val res = withContext(Dispatchers.IO) {
-                    firebaseSyncManager.connectAndSignIn(config, email, password, createIfMissing)
-                }
-                res.onSuccess {
-                    showToast("Firebase connected: ${it.userEmail}")
-                }.onFailure {
-                    errorMessageFlow.value = it.message ?: "Firebase connection failed"
-                }
-            }
-        }
-    }
-
-    fun testFirebaseConnection(config: FirebaseCloudConfig) {
-        viewModelScope.launch {
-            runSafe {
-                val res = withContext(Dispatchers.IO) { firebaseSyncManager.testConnection(config) }
-                res.onSuccess { showToast(it) }
-                    .onFailure { errorMessageFlow.value = it.message ?: "Connection test failed" }
-            }
-        }
-    }
-
-    fun syncFirebaseNow(config: FirebaseCloudConfig) {
-        viewModelScope.launch {
-            runSafe {
-                val res = withContext(Dispatchers.IO) { firebaseSyncManager.syncNow(config) }
-                res.onSuccess {
-                    refreshDbSize()
-                    showToast(it.lastSyncStatus)
-                }.onFailure {
-                    errorMessageFlow.value = it.message ?: "Sync failed"
+                try {
+                    withContext(Dispatchers.IO) {
+                        apiClient.resetPassword(email, code, newPassword)
+                    }
+                    onDone(true)
+                } catch (error: Exception) {
+                    onDone(false)
+                    throw error
                 }
             }
         }
     }
 
-    fun disconnectFirebase() {
+    fun changePassword(currentPassword: String, newPassword: String, onDone: (Boolean) -> Unit) {
         viewModelScope.launch {
             runSafe {
+                try {
+                    withContext(Dispatchers.IO) {
+                        apiClient.changePassword(currentPassword, newPassword)
+                    }
+                    onDone(true)
+                    showToast("Password updated")
+                } catch (error: Exception) {
+                    onDone(false)
+                    throw error
+                }
+            }
+        }
+    }
+
+    fun deleteAccount(password: String, onDone: () -> Unit) {
+        val session = uiState.value.account.session ?: return
+        viewModelScope.launch {
+            runSafe {
+                withContext(Dispatchers.IO) { apiClient.deleteAccount(password) }
+                SyncScheduler.cancelAll(appContext)
                 withContext(Dispatchers.IO) {
-                    firebaseSyncManager.disconnect(uiState.value.firebaseConfig)
+                    CreditLoggerDatabase.activateScope(
+                        appContext,
+                        CreditLoggerDatabase.GUEST_SCOPE,
+                        includeLocalData = false
+                    )
                 }
-                showToast("Disconnected from Firebase. Local data remains intact.")
+                switchDataLayer(CreditLoggerDatabase.GUEST_SCOPE)
+                authStore.clearSession(guestMode = true)
+                withContext(Dispatchers.IO) {
+                    CreditLoggerDatabase.deleteScope(appContext, session.dbScope)
+                }
+                sessionEpochFlow.value += 1
+                onDone()
+                showToast("Account deleted. This device is back to local-only mode.")
             }
         }
     }
+
+    fun logout() {
+        val session = uiState.value.account.session
+        viewModelScope.launch {
+            runSafe {
+                if (session != null) {
+                    withContext(Dispatchers.IO) { apiClient.logout(session.refreshToken) }
+                }
+                SyncScheduler.cancelAll(appContext)
+                withContext(Dispatchers.IO) {
+                    CreditLoggerDatabase.activateScope(
+                        appContext,
+                        CreditLoggerDatabase.GUEST_SCOPE,
+                        includeLocalData = false
+                    )
+                }
+                switchDataLayer(CreditLoggerDatabase.GUEST_SCOPE)
+                authStore.clearSession(guestMode = true)
+                sessionEpochFlow.value += 1
+                showToast("Signed out. Your local-only ledger is still available.")
+            }
+        }
+    }
+
+    fun continueOffline() {
+        viewModelScope.launch { authStore.setGuestMode(true) }
+    }
+
+    fun requestSignIn() {
+        viewModelScope.launch { authStore.setGuestMode(false) }
+    }
+
+    fun syncNow(silent: Boolean = false) {
+        viewModelScope.launch {
+            val session = authStore.currentSession()
+            if (session == null) {
+                if (!silent) showToast("Sign in to synchronize your ledger.")
+                return@launch
+            }
+            isSyncingFlow.value = true
+            try {
+                val outcome = withContext(Dispatchers.IO) { syncEngine.syncNow() }
+                refreshDbSize()
+                if (!silent) {
+                    showToast(
+                        "Sync complete: ${outcome.pulledRecords} records, ${outcome.tombstones} deletions"
+                    )
+                }
+            } catch (error: Exception) {
+                val message = (error as? ApiException)?.message
+                    ?: error.message
+                    ?: "Sync failed"
+                if (error is ApiException &&
+                    (error.status == 401 || error.code == ApiErrors.AUTH_REQUIRED)
+                ) {
+                    handleAuthExpired(message)
+                }
+                if (!silent) errorMessageFlow.value = message
+            } finally {
+                isSyncingFlow.value = false
+            }
+        }
+    }
+
+    private suspend fun completeSignIn(session: AuthSession, includeLocalData: Boolean) {
+        val copied = withContext(Dispatchers.IO) {
+            CreditLoggerDatabase.activateScope(
+                appContext,
+                session.dbScope,
+                includeLocalData = includeLocalData
+            )
+        }
+        switchDataLayer(session.dbScope)
+        authStore.saveSession(session)
+        sessionEpochFlow.value += 1
+        SyncScheduler.schedulePeriodic(appContext)
+        val name = session.user.name.ifBlank { session.user.email }
+        showToast(
+            if (copied) "Welcome $name. Local records were linked to this account."
+            else "Welcome $name. Your account ledger is ready."
+        )
+        if (apiClient.isConfigured) syncNow(silent = true)
+    }
+
+    private fun bootstrapAccount() {
+        viewModelScope.launch {
+            val account = authStore.accountState.first()
+            val session = account.session
+            if (session == null) {
+                if (CreditLoggerDatabase.getActiveScope(appContext) != CreditLoggerDatabase.GUEST_SCOPE) {
+                    withContext(Dispatchers.IO) {
+                        CreditLoggerDatabase.activateScope(
+                            appContext,
+                            CreditLoggerDatabase.GUEST_SCOPE,
+                            includeLocalData = false
+                        )
+                    }
+                    switchDataLayer(CreditLoggerDatabase.GUEST_SCOPE)
+                }
+                return@launch
+            }
+            if (CreditLoggerDatabase.getActiveScope(appContext) != session.dbScope) {
+                withContext(Dispatchers.IO) {
+                    CreditLoggerDatabase.activateScope(
+                        appContext,
+                        session.dbScope,
+                        includeLocalData = false
+                    )
+                }
+                switchDataLayer(session.dbScope)
+            }
+            if (!apiClient.isConfigured) return@launch
+            SyncScheduler.schedulePeriodic(appContext)
+            if (networkFlow.value) {
+                try {
+                    val profile = withContext(Dispatchers.IO) { apiClient.fetchProfile() }
+                    authStore.updateUser(profile.toAccountUser())
+                    syncNow(silent = true)
+                } catch (error: ApiException) {
+                    if (error.status == 401 || error.code == ApiErrors.AUTH_REQUIRED) {
+                        handleAuthExpired(error.message)
+                    } else {
+                        authStore.recordError(error.message)
+                        syncNow(silent = true)
+                    }
+                } catch (error: Exception) {
+                    authStore.recordError(error.message ?: "Account check failed")
+                    syncNow(silent = true)
+                }
+            }
+        }
+    }
+
+    private suspend fun handleAuthExpired(message: String) {
+        authStore.recordError(message)
+        authStore.clearSession(guestMode = false)
+        withContext(Dispatchers.IO) {
+            CreditLoggerDatabase.activateScope(
+                appContext,
+                CreditLoggerDatabase.GUEST_SCOPE,
+                includeLocalData = false
+            )
+        }
+        switchDataLayer(CreditLoggerDatabase.GUEST_SCOPE)
+        sessionEpochFlow.value += 1
+    }
+
+    private fun registerNetworkMonitor() {
+        val manager = connectivityManager ?: return
+        runCatching {
+            manager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    networkFlow.value = hasValidatedInternet()
+                }
+
+                override fun onLost(network: Network) {
+                    networkFlow.value = hasValidatedInternet()
+                }
+
+                override fun onCapabilitiesChanged(
+                    network: Network,
+                    networkCapabilities: NetworkCapabilities
+                ) {
+                    networkFlow.value = hasValidatedInternet()
+                }
+            })
+        }
+        networkFlow.value = hasValidatedInternet()
+    }
+
+    private fun hasValidatedInternet(): Boolean {
+        val manager = connectivityManager ?: return false
+        val network = manager.activeNetwork ?: return false
+        val capabilities = manager.getNetworkCapabilities(network) ?: return false
+        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    private fun activeScope(): String = CreditLoggerDatabase.getActiveScope(appContext)
+
+    private fun createDataLayer(scope: String): DataLayer {
+        val database = CreditLoggerDatabase.getInstanceForScope(appContext, scope)
+        return DataLayer(
+            scope = scope,
+            db = database,
+            repository = LedgerRepository(database, appContext),
+            backupManager = JsonBackupManager(database),
+            syncEngine = SyncEngine(appContext, database, authStore)
+        )
+    }
+
+    /**
+     * Rebinds every read/write to another account database. The repository flows
+     * are flat-mapped from [dataLayerFlow], so collectors move to the new file
+     * before any write can occur.
+     */
+    private suspend fun switchDataLayer(scope: String) {
+        if (dataLayerFlow.value.scope == scope && dataLayerFlow.value.db.isOpen) return
+        val next = withContext(Dispatchers.IO) { createDataLayer(scope) }
+        dataLayerFlow.value = next
+        refreshDbSize()
+    }
+
+    private class DataLayer(
+        val scope: String,
+        val db: CreditLoggerDatabase,
+        val repository: LedgerRepository,
+        val backupManager: JsonBackupManager,
+        val syncEngine: SyncEngine
+    )
 
     private fun refreshDbSize() {
         viewModelScope.launch(Dispatchers.IO) {
@@ -938,8 +1256,7 @@ class CreditLoggerViewModel(application: Application) : AndroidViewModel(applica
         val audits: List<AuditLog>,
         val reminders: List<Reminder>,
         val settings: AppSettings,
-        val security: SecurityState,
-        val fbConfig: FirebaseCloudConfig
+        val security: SecurityState
     )
 
     private data class FilterData(
